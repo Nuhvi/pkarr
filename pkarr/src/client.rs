@@ -662,6 +662,9 @@ impl From<PutMutableError> for PublishError {
                 mainline::errors::PutQueryError::ErrorResponse(error) => {
                     QueryError::DhtErrorResponse(error.code, error.description)
                 }
+                // The dht crate added a put query error that this crate does not know.
+                // Error code 0 means there is no KRPC error code.
+                error => QueryError::DhtErrorResponse(0, error.to_string()),
             }),
             PutMutableError::Concurrency(error) => PublishError::Concurrency(match error {
                 mainline::errors::ConcurrencyError::ConflictRisk => ConcurrencyError::ConflictRisk,
@@ -669,7 +672,18 @@ impl From<PutMutableError> for PublishError {
                     ConcurrencyError::NotMostRecent
                 }
                 mainline::errors::ConcurrencyError::CasFailed => ConcurrencyError::CasFailed,
+                error => {
+                    // The dht crate added a concurrency error that this crate does not know.
+                    // A conflict risk is the safe assumption for an unknown concurrency error.
+                    cross_debug!("Unknown DHT concurrency error: {error}");
+                    ConcurrencyError::ConflictRisk
+                }
             }),
+            error => {
+                // The dht crate added a put error that this crate does not know.
+                // Error code 0 means there is no KRPC error code.
+                PublishError::Query(QueryError::DhtErrorResponse(0, error.to_string()))
+            }
         }
     }
 }

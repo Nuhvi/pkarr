@@ -129,6 +129,7 @@ pub async fn index(State(state): State<AppState>) -> Result<impl IntoResponse, E
     let utilization = 100.0 * size as f32 / capacity as f32;
 
     let info = state.client.dht().expect("dht node").info();
+    let dht_size_estimate = info.dht_size_estimate();
 
     let html_content = format!(
         r#"<!DOCTYPE html>
@@ -180,8 +181,8 @@ pub async fn index(State(state): State<AppState>) -> Result<impl IntoResponse, E
         size = format_number(size),
         capacity = format_number(capacity),
         utilization = utilization,
-        confidence = info.dht_size_estimate().1,
-        dht_size = format_number(info.dht_size_estimate().0),
+        confidence = dht_size_estimate.std_dev,
+        dht_size = format_number(dht_size_estimate.size),
         node_port = info
             .public_address()
             .map(|addr| addr.port())

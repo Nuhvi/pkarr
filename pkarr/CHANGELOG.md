@@ -2,6 +2,12 @@
 
 All notable changes to pkarr will be documented in this file.
 
+## [5.0.0](https://github.com/Nuhvi/pkarr/compare/pkarr-client-v4.1.1...pkarr-client-v5.0.0) - 2026-11-23
+
+### Changed
+
+- Upgrade to  dht v8.0.0.
+
 ## [4.1.1](https://github.com/Nuhvi/pkarr/compare/pkarr-client-v4.1.0...pkarr-client-v4.1.1) - 2026-02-26
 
 ### Fixed

@@ -37,7 +37,7 @@ impl Endpoint {
         // Shuffle the vector first
         shuffle(&mut records);
         // Sort by priority
-        records.sort_by(|a, b| b.priority.cmp(&a.priority));
+        records.sort_by_key(|b| std::cmp::Reverse(b.priority));
 
         let mut addrs = HashSet::new();
         for record in signed_packet.resource_records("@") {
@@ -66,13 +66,8 @@ impl Endpoint {
 
                 let port = s
                     .get_param(SVCB::PORT)
-                    .map(|bytes| {
-                        let mut arr = [0_u8; 2];
-                        arr[0] = bytes[0];
-                        arr[1] = bytes[1];
-
-                        u16::from_be_bytes(arr)
-                    })
+                    .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+                    .map(u16::from_be_bytes)
                     .unwrap_or_default();
 
                 let addrs = if &target == "." {
@@ -196,7 +191,12 @@ fn shuffle<T>(slice: &mut [T]) {
     for i in 1..slice.len() {
         if chunk_remaining == 0 {
             let mut buf = [0u8; 8];
-            getrandom::fill(&mut buf).expect("getrandom failed");
+
+            if getrandom::fill(&mut buf).is_err() {
+                // Randomization is best effort. Keep the current order on failure.
+                return;
+            }
+
             chunk = u64::from_le_bytes(buf);
             chunk_remaining = 64;
         }

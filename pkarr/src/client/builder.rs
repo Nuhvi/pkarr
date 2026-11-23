@@ -12,7 +12,7 @@ use crate::{errors::BuildError, Client};
 use crate::{Cache, DEFAULT_CACHE_SIZE, DEFAULT_MAXIMUM_TTL, DEFAULT_MINIMUM_TTL};
 
 #[cfg(feature = "endpoints")]
-pub const DEFAULT_MAX_RECURSION_DEPTH: u8 = 7;
+pub(crate) const DEFAULT_MAX_RECURSION_DEPTH: u8 = 7;
 
 /// Default request timeout for relays requests.
 #[cfg(relays)]
@@ -70,8 +70,9 @@ impl Default for Config {
             relays: Some(
                 crate::DEFAULT_RELAYS
                     .iter()
-                    .map(|s| {
-                        Url::parse(s).expect("DEFAULT_RELAYS should be parsed to Url successfully.")
+                    .map(|s| match Url::parse(s) {
+                        Ok(url) => url,
+                        Err(_) => unreachable!("DEFAULT_RELAYS always contains valid URLs"),
                     })
                     .collect(),
             ),

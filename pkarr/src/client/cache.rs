@@ -77,44 +77,46 @@ impl InMemoryCache {
     }
 }
 
+// The Google Rust style guide forbids access to the data of a poisoned lock.
+// This code panics instead. A poisoned lock shows that another thread panicked.
+#[allow(clippy::expect_used)]
 impl Cache for InMemoryCache {
     fn capacity(&self) -> usize {
         self.inner
             .read()
-            .expect("InMemoryCache RwLock")
+            .expect("InMemoryCache lock is poisoned")
             .cap()
             .into()
     }
 
     fn len(&self) -> usize {
-        self.inner.read().expect("InMemoryCache RwLock").len()
+        self.inner
+            .read()
+            .expect("InMemoryCache lock is poisoned")
+            .len()
     }
 
     /// Puts [SignedPacket], if a version of the  packet already exists,
     /// and it has the same [SignedPacket::as_bytes], then only [SignedPacket::last_seen] will be
     /// updated, otherwise the input will be cloned.
     fn put(&self, key: &CacheKey, signed_packet: &SignedPacket) {
-        let mut lock = self.inner.write().expect("InMemoryCache RwLock");
+        let mut cache = self.inner.write().expect("InMemoryCache lock is poisoned");
 
-        match lock.get_mut(key) {
-            Some(existing) => {
-                if existing.as_bytes() == signed_packet.as_bytes() {
-                    // just refresh the last_seen
-                    existing.set_last_seen(signed_packet.last_seen())
-                } else {
-                    lock.put(*key, signed_packet.clone());
-                }
-            }
-            None => {
-                lock.put(*key, signed_packet.clone());
+        let existing = cache.get_mut(key);
+        if let Some(existing) = existing {
+            if existing.as_bytes() == signed_packet.as_bytes() {
+                // just refresh the last_seen
+                existing.set_last_seen(signed_packet.last_seen());
+                return;
             }
         }
+        cache.put(*key, signed_packet.clone());
     }
 
     fn get(&self, key: &CacheKey) -> Option<SignedPacket> {
         self.inner
             .write()
-            .expect("InMemoryCache RwLock")
+            .expect("InMemoryCache lock is poisoned")
             .get(key)
             .cloned()
     }
@@ -122,7 +124,7 @@ impl Cache for InMemoryCache {
     fn get_read_only(&self, key: &CacheKey) -> Option<SignedPacket> {
         self.inner
             .read()
-            .expect("InMemoryCache RwLock")
+            .expect("InMemoryCache lock is poisoned")
             .peek(key)
             .cloned()
     }

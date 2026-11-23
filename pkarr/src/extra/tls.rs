@@ -153,7 +153,9 @@ impl From<Client> for rustls::ClientConfig {
 fn create_client_config_with_ring() -> DangerousClientConfigBuilder {
     rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
         .with_safe_default_protocol_versions()
-        .expect("version supported by ring")
+        .unwrap_or_else(|_| {
+            unreachable!("the ring provider supports the default protocol versions")
+        })
         .dangerous()
 }
 
@@ -161,19 +163,20 @@ impl Keypair {
     /// Return a RawPublicKey certified key according to [RFC 7250](https://tools.ietf.org/html/rfc7250)
     /// useful to use with [rustls::ConfigBuilder::with_cert_resolver] and [rustls::server::AlwaysResolvesServerRawPublicKeys]
     pub fn to_rpk_certified_key(&self) -> CertifiedKey {
+        // An Ed25519 keypair always converts to a PKCS#8 DER document.
         let client_private_key = any_eddsa_type(
             &self
                 .0
                 .to_pkcs8_der()
-                .expect("Keypair::to_rpk_certificate: convert secret key to pkcs8 der")
+                .unwrap_or_else(|_| unreachable!("a valid Ed25519 key encodes as PKCS#8 DER"))
                 .as_bytes()
                 .into(),
         )
-        .expect("Keypair::to_rpk_certificate: convert KeyPair to rustls SigningKey");
+        .unwrap_or_else(|_| unreachable!("a PKCS#8 Ed25519 key is a valid rustls key"));
 
         let client_public_key = client_private_key
             .public_key()
-            .expect("Keypair::to_rpk_certificate: load SPKI");
+            .unwrap_or_else(|| unreachable!("an Ed25519 signing key always publishes an SPKI"));
         let client_public_key_as_cert = CertificateDer::from(client_public_key.to_vec());
 
         CertifiedKey::new(vec![client_public_key_as_cert], client_private_key)
@@ -187,7 +190,9 @@ impl Keypair {
 
         ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
             .with_safe_default_protocol_versions()
-            .expect("version supported by ring")
+            .unwrap_or_else(|_| {
+                unreachable!("the ring provider supports the default protocol versions")
+            })
             .with_no_client_auth()
             .with_cert_resolver(std::sync::Arc::new(cert_resolver))
     }
@@ -208,6 +213,8 @@ impl From<&Keypair> for ServerConfig {
 impl PublicKey {
     /// Converts the public key to a DER-encoded document.
     pub fn to_public_key_der(&self) -> Document {
-        self.0.to_public_key_der().expect("to_public_key_der")
+        self.0.to_public_key_der().unwrap_or_else(|_| {
+            unreachable!("a valid Ed25519 public key always encodes as a DER document")
+        })
     }
 }

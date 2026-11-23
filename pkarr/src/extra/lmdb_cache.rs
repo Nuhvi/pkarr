@@ -86,6 +86,9 @@ impl Debug for LmdbCache {
     }
 }
 
+// The Google Rust style guide forbids access to the data of a poisoned lock.
+// Opening an LMDB environment requires unsafe code.
+#[allow(clippy::expect_used, unsafe_code)]
 impl LmdbCache {
     /// Creates a new [LmdbCache] at the `env_path` and set the [heed::EnvOpenOptions::map_size]
     /// to a multiple of the `capacity` by [SignedPacket::MAX_BYTES], aligned to system's page size,
@@ -108,6 +111,9 @@ impl LmdbCache {
 
         fs::create_dir_all(env_path)?;
 
+        // SAFETY: this function is `unsafe` because LMDB's [open][heed::EnvOpenOptions::open]
+        // is unsafe if the lock file is broken (Undefined Behavior). The caller must guarantee
+        // the lock file is valid, see the `# Safety` section above.
         let env = unsafe {
             EnvOpenOptions::new()
                 .map_size(map_size)
@@ -140,8 +146,11 @@ impl LmdbCache {
 
     /// Convenient wrapper around [Self::open].
     ///
-    /// Make sure to read the safety section in [Self::open]
-    pub fn open_unsafe(env_path: &Path, capacity: usize) -> Result<Self, Error> {
+    /// # Safety
+    ///
+    /// The caller must uphold the safety requirements of [Self::open].
+    pub unsafe fn open_unsafe(env_path: &Path, capacity: usize) -> Result<Self, Error> {
+        // SAFETY: the caller upholds the safety requirements of [Self::open].
         unsafe { Self::open(env_path, capacity) }
     }
 
@@ -168,7 +177,10 @@ impl LmdbCache {
         let key_to_time = self.key_to_time_table;
         let time_to_key = self.time_to_key_table;
 
-        let mut batch = self.batch.write().expect("LmdbCache::batch.write()");
+        let mut batch = self
+            .batch
+            .write()
+            .expect("LmdbCache batch lock is poisoned");
         update_lru(&mut wtxn, packets, key_to_time, time_to_key, &batch)?;
 
         let len = packets.len(&wtxn)? as usize;
@@ -208,7 +220,7 @@ impl LmdbCache {
     fn internal_get(&self, key: &CacheKey) -> Result<Option<SignedPacket>, heed::Error> {
         self.batch
             .write()
-            .expect("LmdbCache::batch.write()")
+            .expect("LmdbCache batch lock is poisoned")
             .push(*key);
 
         self.internal_get_read_only(key)
@@ -316,14 +328,16 @@ mod tests {
     fn max_map_size() {
         let env_path = std::env::temp_dir().join(Timestamp::now().to_string());
 
-        LmdbCache::open_unsafe(&env_path, usize::MAX).unwrap();
+        // SAFETY: the test uses a fresh LMDB path.
+        unsafe { LmdbCache::open_unsafe(&env_path, usize::MAX) }.unwrap();
     }
 
     #[test]
     fn lru_capacity() {
         let env_path = std::env::temp_dir().join(Timestamp::now().to_string());
 
-        let cache = LmdbCache::open_unsafe(&env_path, 2).unwrap();
+        // SAFETY: the test uses a fresh LMDB path.
+        let cache = unsafe { LmdbCache::open_unsafe(&env_path, 2) }.unwrap();
 
         let mut keys = vec![];
 
@@ -382,7 +396,8 @@ mod tests {
     fn lru_capacity_refresh_oldest() {
         let env_path = std::env::temp_dir().join(Timestamp::now().to_string());
 
-        let cache = LmdbCache::open_unsafe(&env_path, 2).unwrap();
+        // SAFETY: the test uses a fresh LMDB path.
+        let cache = unsafe { LmdbCache::open_unsafe(&env_path, 2) }.unwrap();
 
         let mut keys = vec![];
 

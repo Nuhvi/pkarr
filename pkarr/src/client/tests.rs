@@ -741,6 +741,7 @@ async fn discard_cache_with_zero_capacity() {
             builder.bootstrap(&testnet.bootstrap);
             builder
         });
+    // SAFETY: the relay is run on a test network with a freshly created LMDB lock file.
     let relay = unsafe { builder.run().await.unwrap() };
     let relay_url = relay.local_url();
 

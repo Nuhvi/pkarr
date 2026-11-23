@@ -20,6 +20,7 @@ impl Keypair {
     pub fn random() -> Keypair {
         let mut bytes = [0u8; 32];
 
+        #[allow(clippy::expect_used)]
         getrandom::fill(&mut bytes).expect("getrandom failed");
 
         let signing_key: SigningKey = SigningKey::from_bytes(&bytes);

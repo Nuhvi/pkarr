@@ -9,11 +9,11 @@ macro_rules! cross_debug {
     };
 }
 
-pub mod cache;
+pub(crate) mod cache;
 
 #[cfg(not(wasm_browser))]
-pub mod blocking;
-pub mod builder;
+pub(crate) mod blocking;
+pub(crate) mod builder;
 #[cfg(all(dht, relays))]
 mod futures;
 #[cfg(relays)]
@@ -101,25 +101,13 @@ impl Client {
         #[cfg(dht)] dht: Option<Dht>, // replace with actual type
         #[cfg(not(dht))] dht: Option<()>,
     ) -> Result<Client, BuildError> {
-        let cache = if config.cache_size == 0 {
+        let cache: Option<Arc<dyn Cache>> = if config.cache_size == 0 {
             None
+        } else if let Some(cache) = config.cache.clone() {
+            (cache.capacity() != 0).then_some(cache)
         } else {
-            let cache = config.cache.clone();
-
-            if let Some(cache) = cache {
-                if cache.capacity() == 0 {
-                    None
-                } else {
-                    Some(cache)
-                }
-            } else {
-                Some(
-                    cache.unwrap_or(Arc::new(InMemoryCache::new(
-                        NonZeroUsize::new(config.cache_size)
-                            .expect("if cache size is zero cache should be disabled."),
-                    ))),
-                )
-            }
+            NonZeroUsize::new(config.cache_size)
+                .map(|capacity| Arc::new(InMemoryCache::new(capacity)) as Arc<dyn Cache>)
         };
 
         #[cfg(relays)]
@@ -129,7 +117,7 @@ impl Client {
             }
 
             let relays_client =
-                RelaysClient::new(relays.clone().into_boxed_slice(), config.request_timeout);
+                RelaysClient::new(relays.clone().into_boxed_slice(), config.request_timeout)?;
 
             Some(relays_client)
         } else {
@@ -294,9 +282,11 @@ impl Client {
         async_compat_if_necessary(async move {
             let cache_key: CacheKey = public_key.as_ref().into();
 
-            let cache = self.0.cache.clone().unwrap_or(Arc::new(InMemoryCache::new(
-                1.try_into().expect("infallible"),
-            )));
+            let cache = self
+                .0
+                .cache
+                .clone()
+                .unwrap_or(Arc::new(InMemoryCache::new(NonZeroUsize::MIN)));
 
             let mut stream = self.resolve_stream(
                 public_key.clone(),
@@ -327,10 +317,10 @@ impl Client {
             .and_then(|cache| cache.get(&cache_key))
         {
             if cached.more_recent_than(signed_packet) {
-                return Err(ConcurrencyError::NotMostRecent)?;
+                return Err(ConcurrencyError::NotMostRecent.into());
             } else if let Some(cas) = cas {
                 if cached.timestamp() != cas {
-                    return Err(ConcurrencyError::CasFailed)?;
+                    return Err(ConcurrencyError::CasFailed.into());
                 }
             }
         }
@@ -370,28 +360,31 @@ impl Client {
         };
 
         #[cfg(all(dht, not(relays)))]
-        return dht_future.expect("infallible").await;
+        return match dht_future {
+            Some(dht_future) => dht_future.await,
+            None => unreachable!("a client always has at least one network"),
+        };
 
         #[cfg(all(relays, not(dht)))]
-        return relays_future.expect("infallible").await;
+        return match relays_future {
+            Some(relays_future) => relays_future.await,
+            None => unreachable!("a client always has at least one network"),
+        };
 
         #[cfg(all(dht, relays))]
-        return if let Some(dht_future) = dht_future {
-            if let Some(relays_future) = relays_future {
+        return match (dht_future, relays_future) {
+            (Some(dht_future), Some(relays_future)) => {
                 let result = publish_both_networks(dht_future, relays_future).await;
 
-                self.0
-                    .relays
-                    .as_ref()
-                    .expect("infallible")
-                    .cancel_publish(&signed_packet.public_key());
+                if let Some(relays) = self.0.relays.as_ref() {
+                    relays.cancel_publish(&signed_packet.public_key());
+                }
 
                 result
-            } else {
-                dht_future.await
             }
-        } else {
-            relays_future.expect("infallible").await
+            (Some(dht_future), None) => dht_future.await,
+            (None, Some(relays_future)) => relays_future.await,
+            (None, None) => unreachable!("a client always has at least one network"),
         };
     }
 
@@ -428,7 +421,7 @@ impl Client {
                 &public_key
             );
 
-            self.cache().expect("infallible").get(&cache_key)
+            self.cache().and_then(|cache| cache.get(&cache_key))
         } else {
             // Wait for the earliest positive response.
             let first = stream.next().await;
@@ -449,11 +442,11 @@ impl Client {
         cache_key: CacheKey,
         more_recent_than: Option<Timestamp>,
     ) -> Pin<Box<dyn Stream<Item = SignedPacket>>> {
-        let stream = self
-            .0
-            .relays
-            .as_ref()
-            .expect("infallible")
+        let Some(relays) = self.0.relays.as_ref() else {
+            unreachable!("a client always has at least one network")
+        };
+
+        let stream = relays
             .resolve_futures(&public_key, more_recent_than)
             .filter_map(|opt| opt)
             .filter_map(move |signed_packet| {
@@ -504,16 +497,22 @@ impl Client {
             .map(|relays| relays.resolve(public_key, more_recent_than));
 
         #[cfg(all(dht, not(relays)))]
-        return dht_stream.expect("infallible");
+        return match dht_stream {
+            Some(dht_stream) => dht_stream,
+            None => unreachable!("a client always has at least one network"),
+        };
 
         #[cfg(all(relays, not(dht)))]
-        return relays_stream.expect("infallible");
+        return match relays_stream {
+            Some(relays_stream) => relays_stream,
+            None => unreachable!("a client always has at least one network"),
+        };
 
         #[cfg(all(dht, relays))]
         match (dht_stream, relays_stream) {
             (Some(s), None) | (None, Some(s)) => s,
             (Some(a), Some(b)) => Box::pin(select_stream(a, b)),
-            (None, None) => unreachable!("should not create a client with no network"),
+            (None, None) => unreachable!("a client always has at least one network"),
         }
     }
 }
@@ -585,6 +584,11 @@ pub enum BuildError {
     #[error("Passed an empty list of relays")]
     /// Passed an empty list of relays
     EmptyListOfRelays,
+
+    #[cfg(relays)]
+    #[error("Failed to build the HTTP client: {0}")]
+    /// Failed to build the HTTP client.
+    HttpClient(#[from] reqwest::Error),
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq, Hash)]

@@ -157,3 +157,36 @@ required-features = ["reqwest-builder"]
 [[example]]
 name = "http-serve"
 required-features = ["tls"]
+
+[lints.rust]
+missing_docs = "deny"
+unused_must_use = "deny"
+unsafe_code = "deny"
+unreachable_pub = "deny"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+[lints.clippy]
+# groups
+perf = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+
+# pedantic = { level = "warn", priority = -1 }
+
+# The `cargo` group, except `multiple_crate_versions`.
+# Dependencies contain several versions of some crates, such as `getrandom`,
+# `spin`, and `windows-sys`.
+cargo_common_metadata = "deny"
+negative_feature_names = "deny"
+redundant_feature_names = "deny"
+wildcard_dependencies = "deny"
+
+# restriction
+panic = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+undocumented_unsafe_blocks = "deny"

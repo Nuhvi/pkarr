@@ -497,9 +497,9 @@ dependencies = [
 
 [[package]]
 name = "dht"
-version = "6.4.1"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e68882d2d2910e00f55ad53aa8000d5968880587b279db6e12500d04adedd4a6"
+checksum = "4eb40eb9ec40914723865fb6796a6ae627e7e7dfd4786398b5c3d4f28d54c687"
 dependencies = [
  "crc",
  "document-features",

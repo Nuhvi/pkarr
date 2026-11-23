@@ -123,7 +123,6 @@ impl std::fmt::Display for CouldNotResolveEndpoint {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-
     use crate::dns::rdata::SVCB;
     use crate::mainline::Testnet;
     use crate::{Client, Keypair};

@@ -5,7 +5,6 @@
 
 use clap::{Parser, ValueEnum};
 use std::time::Instant;
-use tracing_subscriber;
 
 use pkarr_client::{Client, PublicKey};
 
@@ -37,11 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
-    let public_key: PublicKey = cli
-        .public_key
-        .as_str()
-        .try_into()
-        .expect("Invalid zbase32 encoded key");
+    let public_key: PublicKey = cli.public_key.as_str().try_into()?;
 
     let mut builder = Client::builder();
 
@@ -53,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
             builder.no_dht();
 
             if let Some(relays) = cli.relays {
-                builder.relays(&relays).unwrap();
+                builder.relays(&relays)?;
             }
         }
         _ => {}

@@ -4,7 +4,6 @@
 //! unless the provided IP is public and the port number is forwarded.
 
 use tracing::Level;
-use tracing_subscriber;
 
 use axum::{routing::get, Router};
 use axum_server::tls_rustls::RustlsConfig;
@@ -67,13 +66,13 @@ async fn publish_server_pkarr(
     keypair: &Keypair,
     socket_addr: &SocketAddr,
 ) -> anyhow::Result<()> {
-    let mut svcb = SVCB::new(0, ".".try_into().expect("infallible"));
+    let mut svcb = SVCB::new(0, ".".try_into()?);
     svcb.set_port(socket_addr.port());
 
     let signed_packet = SignedPacket::builder()
-        .https(".".try_into().unwrap(), svcb, 60 * 60)
-        .address(".".try_into().unwrap(), socket_addr.ip(), 60 * 60)
-        .sign(&keypair)?;
+        .https(".".try_into()?, svcb, 60 * 60)
+        .address(".".try_into()?, socket_addr.ip(), 60 * 60)
+        .sign(keypair)?;
 
     client.publish(&signed_packet, None).await?;
 

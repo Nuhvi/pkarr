@@ -1,11 +1,16 @@
 #![doc = include_str!("../README.md")]
 //! ## Feature flags
 #![doc = document_features::document_features!()]
-//!
-
-#![deny(missing_docs)]
-#![deny(rustdoc::broken_intra_doc_links)]
-#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+// Tests use panics for assertions.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        unsafe_code
+    )
+)]
 
 // Modules
 #[cfg(client)]

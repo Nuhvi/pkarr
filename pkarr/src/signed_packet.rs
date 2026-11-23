@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use ntimestamp::Timestamp;
 
+/// Number of bytes before the encoded DNS packet: public key, signature, and timestamp.
+const SIGNED_PACKET_HEADER_LEN: usize = 32 + 64 + 8;
+
 #[derive(Debug, Clone, Default)]
 /// A builder for [SignedPacket] with many convenient methods,
 /// see [SignedPacket::builder] documentation for examples of how to use this builder.
@@ -157,20 +160,34 @@ impl Inner {
         timestamp: u64,
         encoded_packet: &[u8],
     ) -> Result<Self, SimpleDnsError> {
-        // Create the inner bytes from <public_key><signature>timestamp><v>
-        let mut bytes = BytesMut::with_capacity(encoded_packet.len() + 104);
+        // Create the inner bytes from <public_key><signature><timestamp><v>
+        let mut bytes = BytesMut::with_capacity(encoded_packet.len() + SIGNED_PACKET_HEADER_LEN);
 
         bytes.extend_from_slice(public_key.as_bytes());
         bytes.extend_from_slice(&signature.to_bytes());
         bytes.extend_from_slice(&timestamp.to_be_bytes());
         bytes.extend_from_slice(encoded_packet);
 
-        Self::try_new(bytes.into(), |bytes| Packet::parse(&bytes[104..]))
+        Self::try_from_bytes(bytes.into())
     }
 
     fn try_from_bytes(bytes: Bytes) -> Result<Self, SimpleDnsError> {
-        Inner::try_new(bytes, |bytes| Packet::parse(&bytes[104..]))
+        Inner::try_new(bytes, |bytes| {
+            let (_, encoded_packet) = bytes
+                .split_at_checked(SIGNED_PACKET_HEADER_LEN)
+                .ok_or(SimpleDnsError::InsufficientData)?;
+
+            Packet::parse(encoded_packet)
+        })
     }
+}
+
+/// The public key, signature, and timestamp at the start of a signed packet.
+#[derive(Clone, PartialEq, Eq)]
+struct Header {
+    public_key: PublicKey,
+    signature: Signature,
+    timestamp: Timestamp,
 }
 
 #[derive(PartialEq, Eq)]
@@ -178,6 +195,7 @@ impl Inner {
 pub struct SignedPacket {
     inner: Inner,
     last_seen: Timestamp,
+    header: Header,
 }
 
 impl SignedPacket {
@@ -261,33 +279,39 @@ impl SignedPacket {
             .map(|answer| normalize_name(&origin, answer.name.to_string()))
             .collect();
 
-        answers.iter().enumerate().for_each(|(index, answer)| {
+        for (name, answer) in normalized_names.iter().zip(answers) {
             packet.answers.push(ResourceRecord::new(
-                Name::new_unchecked(&normalized_names[index]).to_owned(),
+                Name::new_unchecked(name).to_owned(),
                 answer.class,
                 answer.ttl,
                 answer.rdata.clone(),
-            ))
-        });
+            ));
+        }
 
         // Encode the packet as `v` and verify its length
-        let encoded_packet = packet.build_bytes_vec_compressed()?;
+        let encoded_packet = packet
+            .build_bytes_vec_compressed()
+            .map_err(SignedPacketBuildError::FailedToWrite)?;
 
         if encoded_packet.len() > 1000 {
             return Err(SignedPacketBuildError::PacketTooLarge(encoded_packet.len()));
         }
 
+        let public_key = keypair.public_key();
         let signature = keypair.sign(&signable(timestamp.into(), &encoded_packet));
 
+        let inner =
+            Inner::try_from_parts(&public_key, &signature, timestamp.into(), &encoded_packet)
+                .map_err(SignedPacketBuildError::InvalidPacket)?;
+
         Ok(SignedPacket {
-            inner: Inner::try_from_parts(
-                &keypair.public_key(),
-                &signature,
-                timestamp.into(),
-                &encoded_packet,
-            )
-            .expect("SignedPacket::new() try_from_parts should not fail"),
+            inner,
             last_seen: Timestamp::now(),
+            header: Header {
+                public_key,
+                signature,
+                timestamp,
+            },
         })
     }
 
@@ -330,16 +354,23 @@ impl SignedPacket {
     ///
     /// That is useful for backwards compatibility if you
     /// ever stored the [SignedPacket::last_seen] as Little Endian in previous versions.
-    pub fn deserialize(bytes: &[u8]) -> Result<Self, SimpleDnsError> {
-        let mut last_seen = Timestamp::try_from(&bytes[0..8]).unwrap_or_default();
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, SignedPacketVerifyError> {
+        let (last_seen_bytes, bytes) = bytes.split_at_checked(8).ok_or(
+            SignedPacketVerifyError::InvalidSignedPacketBytesLength(bytes.len()),
+        )?;
+
+        let mut last_seen = Timestamp::try_from(last_seen_bytes).unwrap_or_default();
 
         if last_seen > (Timestamp::now() + 60_000_000) {
             last_seen = Timestamp::from(0)
         }
 
+        let (header, _) = parse_header(bytes)?;
+
         Ok(SignedPacket {
-            inner: Inner::try_from_bytes(bytes[8..].to_owned().into())?,
+            inner: Inner::try_from_bytes(bytes.to_owned().into())?,
             last_seen,
+            header,
         })
     }
 
@@ -351,13 +382,13 @@ impl SignedPacket {
 
     /// Returns the [PublicKey] of the signer of this [SignedPacket]
     pub fn public_key(&self) -> PublicKey {
-        PublicKey::try_from(&self.inner.borrow_owner()[0..32]).expect("SignedPacket::public_key()")
+        self.header.public_key.clone()
     }
 
     /// Returns the [Signature] of the the bencoded sequence number concatenated with the
     /// encoded and compressed packet, as defined in [BEP_0044](https://www.bittorrent.org/beps/bep_0044.html)
     pub fn signature(&self) -> Signature {
-        Signature::try_from(&self.inner.borrow_owner()[32..96]).expect("SignedPacket::signature()")
+        self.header.signature
     }
 
     /// Returns the timestamp in microseconds since the [UNIX_EPOCH](std::time::UNIX_EPOCH).
@@ -367,12 +398,7 @@ impl SignedPacket {
     /// but it shouldn't be used for caching for example, instead, use [Self::last_seen]
     /// which is set when you create a new packet.
     pub fn timestamp(&self) -> Timestamp {
-        let bytes = self.inner.borrow_owner();
-        let slice: [u8; 8] = bytes[96..104]
-            .try_into()
-            .expect("SignedPacket::timestamp()");
-
-        u64::from_be_bytes(slice).into()
+        self.header.timestamp
     }
 
     /// Returns the DNS [Packet] compressed and encoded.
@@ -434,13 +460,12 @@ impl SignedPacket {
     pub fn resource_records(&self, name: &str) -> impl Iterator<Item = &ResourceRecord<'_>> {
         let origin = self.public_key().to_z32();
         let normalized_name = normalize_name(&origin, name.to_string());
-        let is_wildcard = normalized_name.starts_with('*');
 
         self.all_resource_records().filter(move |rr| {
-            if is_wildcard {
+            if let Some(suffix) = normalized_name.strip_prefix('*') {
                 rr.name
                     .to_string()
-                    .strip_suffix(&normalized_name[1..])
+                    .strip_suffix(suffix)
                     .map(|m| !m.contains('.'))
                     .unwrap_or_default()
             } else {
@@ -515,45 +540,67 @@ impl SignedPacket {
     ///
     /// You can use [Self::from_relay_payload] instead if you are receiving a response from an HTTP relay.
     fn from_bytes(bytes: &Bytes) -> Result<SignedPacket, SignedPacketVerifyError> {
-        if bytes.len() < 104 {
-            return Err(SignedPacketVerifyError::InvalidSignedPacketBytesLength(
-                bytes.len(),
-            ));
-        }
         if (bytes.len() as u64) > SignedPacket::MAX_BYTES {
             return Err(SignedPacketVerifyError::PacketTooLarge(bytes.len()));
         }
-        let public_key = PublicKey::try_from(&bytes[..32])?;
-        let signature = Signature::from_bytes(
-            bytes[32..96]
-                .try_into()
-                .expect("SignedPacket::from_bytes(); Signature from 64 bytes"),
-        );
-        let timestamp = u64::from_be_bytes(
-            bytes[96..104]
-                .try_into()
-                .expect("SignedPacket::from_bytes(); Timestamp from 8 bytes"),
-        );
 
-        let encoded_packet = &bytes[104..];
+        let (header, encoded_packet) = parse_header(bytes)?;
 
-        public_key.verify(&signable(timestamp, encoded_packet), &signature)?;
+        header.public_key.verify(
+            &signable(header.timestamp.as_u64(), encoded_packet),
+            &header.signature,
+        )?;
 
         Ok(SignedPacket {
             inner: Inner::try_from_bytes(bytes.to_owned())?,
             last_seen: Timestamp::now(),
+            header,
         })
     }
 
     /// Useful for cloning a [SignedPacket], or cerating one from a previously checked bytes,
     /// like ones stored on disk or in a database.
+    #[allow(clippy::expect_used)]
     fn from_bytes_unchecked(bytes: &Bytes, last_seen: impl Into<Timestamp>) -> SignedPacket {
+        // Callers pass bytes that a SignedPacket constructor already checked.
+        let inner = Inner::try_from_bytes(bytes.to_owned())
+            .expect("valid signed packet bytes always parse");
+        let (header, _) = parse_header(bytes).expect("valid signed packet bytes have a header");
+
         SignedPacket {
-            inner: Inner::try_from_bytes(bytes.to_owned())
-                .expect("called SignedPacket::from_bytes_unchecked on invalid bytes"),
+            inner,
             last_seen: last_seen.into(),
+            header,
         }
     }
+}
+
+/// Parses the fixed-size header of a serialized signed packet.
+fn parse_header(bytes: &[u8]) -> Result<(Header, &[u8]), SignedPacketVerifyError> {
+    let Some((public_key, rest)) = bytes.split_first_chunk::<32>() else {
+        return Err(SignedPacketVerifyError::InvalidSignedPacketBytesLength(
+            bytes.len(),
+        ));
+    };
+    let Some((signature, rest)) = rest.split_first_chunk::<64>() else {
+        return Err(SignedPacketVerifyError::InvalidSignedPacketBytesLength(
+            bytes.len(),
+        ));
+    };
+    let Some((timestamp, encoded_packet)) = rest.split_first_chunk::<8>() else {
+        return Err(SignedPacketVerifyError::InvalidSignedPacketBytesLength(
+            bytes.len(),
+        ));
+    };
+
+    Ok((
+        Header {
+            public_key: PublicKey::try_from(public_key.as_slice())?,
+            signature: Signature::from_bytes(signature),
+            timestamp: u64::from_be_bytes(*timestamp).into(),
+        },
+        encoded_packet,
+    ))
 }
 
 fn signable(timestamp: u64, v: &[u8]) -> Box<[u8]> {
@@ -597,7 +644,7 @@ impl From<&SignedPacket> for MutableItem {
             s.public_key().to_bytes(),
             s.signature().to_bytes(),
             // Packet
-            s.inner.borrow_owner()[104..].into(),
+            &s.encoded_packet(),
             s.timestamp().as_u64() as i64,
             None,
         )
@@ -616,6 +663,11 @@ impl TryFrom<&MutableItem> for SignedPacket {
         Ok(Self {
             inner: Inner::try_from_parts(&public_key, &signature, seq, i.value())?,
             last_seen: Timestamp::now(),
+            header: Header {
+                public_key,
+                signature,
+                timestamp: seq.into(),
+            },
         })
     }
 }
@@ -660,24 +712,23 @@ impl Display for SignedPacket {
         write!(
             f,
             "SignedPacket ({}):\n    last_seen: {} seconds ago\n    timestamp: {} {},\n    signature: {}\n    records:\n",
-            &self.public_key(),
-            &self.elapsed(),
-            &self.timestamp(),
-            &self.timestamp().format_http_date(),
-            &self.signature(),
+            self.public_key(),
+            self.elapsed(),
+            self.timestamp(),
+            self.timestamp().format_http_date(),
+            self.signature(),
         )?;
 
         for answer in &self.packet().answers {
             writeln!(
                 f,
                 "        {}  IN  {}  {}",
-                &answer.name,
-                &answer.ttl,
+                answer.name,
+                answer.ttl,
                 match &answer.rdata {
                     RData::A(A { address }) => format!("A  {}", Ipv4Addr::from(*address)),
                     RData::AAAA(AAAA { address }) => format!("AAAA  {}", Ipv6Addr::from(*address)),
-                    #[allow(clippy::to_string_in_format_args)]
-                    RData::CNAME(name) => format!("CNAME  {}", name.to_string()),
+                    RData::CNAME(name) => format!("CNAME  {}", name.0),
                     RData::TXT(txt) => {
                         format!(
                             "TXT  \"{}\"",
@@ -755,7 +806,11 @@ pub enum SignedPacketBuildError {
 
     #[error("Failed to write encoded DNS packet due to I/O error: {0}")]
     /// Failed to write encoded DNS packet due to I/O error
-    FailedToWrite(#[from] SimpleDnsError),
+    FailedToWrite(SimpleDnsError),
+
+    #[error("Failed to parse the encoded DNS packet: {0}")]
+    /// Failed to parse the encoded DNS packet
+    InvalidPacket(SimpleDnsError),
 }
 
 #[cfg(test)]

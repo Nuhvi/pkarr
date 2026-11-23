@@ -12,7 +12,7 @@ use super::PublishError;
 ///
 /// If Relays network completes succeeds first, it is possible for the query to the
 /// DHT to fail because CAS is outdated, in that case, we should ignore that error.
-pub async fn publish_both_networks(
+pub(crate) async fn publish_both_networks(
     dht_future: impl Future<Output = Result<(), PublishError>> + Send + 'static,
     relays_future: impl Future<Output = Result<(), PublishError>> + Send + 'static,
 ) -> Result<(), PublishError> {
@@ -24,7 +24,7 @@ pub async fn publish_both_networks(
     .await
 }
 
-pub struct SelectFuture {
+pub(crate) struct SelectFuture {
     first_result: Option<(Network, Result<(), PublishError>)>,
     dht_future: Pin<Box<dyn Future<Output = Result<(), PublishError>> + Send>>,
     relays_future: Pin<Box<dyn Future<Output = Result<(), PublishError>> + Send>>,
@@ -105,7 +105,7 @@ impl Future for SelectFuture {
 /// - Alternate between the two streams on each poll.
 /// - Continue polling a stream even after the other is exhausted.
 /// - Only terminate when **both** streams have returned `None`.
-pub fn select_stream(
+pub(crate) fn select_stream(
     dht_stream: Pin<Box<dyn Stream<Item = SignedPacket> + Send>>,
     relays_stream: Pin<Box<dyn Stream<Item = SignedPacket> + Send>>,
 ) -> SelectStream {
@@ -116,7 +116,7 @@ pub fn select_stream(
     }
 }
 
-pub struct SelectStream {
+pub(crate) struct SelectStream {
     mode: Mode,
     dht_stream: Pin<Box<dyn Stream<Item = SignedPacket> + Send>>,
     relays_stream: Pin<Box<dyn Stream<Item = SignedPacket> + Send>>,

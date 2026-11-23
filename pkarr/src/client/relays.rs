@@ -19,11 +19,11 @@ use reqwest::{
     Client, StatusCode,
 };
 
-use super::{ConcurrencyError, PublishError, QueryError};
+use super::{BuildError, ConcurrencyError, PublishError, QueryError};
 use crate::{PublicKey, SignedPacket};
 
 #[derive(Clone)]
-pub struct RelaysClient {
+pub(crate) struct RelaysClient {
     relays: Box<[Url]>,
     http_client: Client,
     timeout: Duration,
@@ -49,21 +49,20 @@ impl Debug for RelaysClient {
 }
 
 impl RelaysClient {
-    pub fn new(relays: Box<[Url]>, timeout: Duration) -> Self {
+    pub(crate) fn new(relays: Box<[Url]>, timeout: Duration) -> Result<Self, BuildError> {
         let inflight_publish = InflightPublishRequests::new(relays.len());
+        let http_client = Client::builder().build()?;
 
-        Self {
+        Ok(Self {
             relays,
-            http_client: Client::builder()
-                .build()
-                .expect("Client building should be infallible"),
+            http_client,
 
             timeout,
             inflight_publish,
-        }
+        })
     }
 
-    pub async fn publish(
+    pub(crate) async fn publish(
         &self,
         signed_packet: &SignedPacket,
         cas: Option<Timestamp>,
@@ -99,25 +98,29 @@ impl RelaysClient {
             });
         }
 
-        futures
+        let result = futures
             .filter_map(|result| match result {
                 Ok(true) => Some(Ok(())),
                 Ok(false) => None,
                 Err(err) => Some(Err(err)),
             })
             .next()
-            .await
-            .expect("relays inflight publish requests done with no success or error!")
+            .await;
+
+        match result {
+            Some(result) => result,
+            None => unreachable!("every in-flight publish request returns a result"),
+        }
     }
 
     #[cfg(not(wasm_browser))]
     /// Cancel an inflight publish request.
-    pub fn cancel_publish(&self, public_key: &PublicKey) {
+    pub(crate) fn cancel_publish(&self, public_key: &PublicKey) {
         self.inflight_publish.cancel_request(public_key);
     }
 
     #[cfg(not(wasm_browser))]
-    pub fn resolve(
+    pub(crate) fn resolve(
         &self,
         public_key: &PublicKey,
         more_recent_than: Option<Timestamp>,
@@ -128,7 +131,7 @@ impl RelaysClient {
         )
     }
 
-    pub fn resolve_futures(
+    pub(crate) fn resolve_futures(
         &self,
         public_key: &PublicKey,
         more_recent_than: Option<Timestamp>,
@@ -170,6 +173,9 @@ pub(crate) struct InflightPublishRequests {
     requests: Arc<Mutex<HashMap<PublicKey, InflightPublishRequest>>>,
 }
 
+// The Google Rust style guide forbids access to the data of a poisoned lock.
+// This code panics instead. A poisoned lock shows that another thread panicked.
+#[allow(clippy::expect_used)]
 impl InflightPublishRequests {
     fn new(relays_count: usize) -> Self {
         Self {
@@ -178,25 +184,28 @@ impl InflightPublishRequests {
         }
     }
 
-    pub fn start_request(
+    pub(crate) fn start_request(
         &self,
         public_key: &PublicKey,
         signed_packet: &SignedPacket,
         cas: Option<Timestamp>,
     ) -> Result<(), PublishError> {
-        let mut requests = self.requests.lock().expect("InflightPublishRequests lock");
+        let mut requests = self
+            .requests
+            .lock()
+            .expect("InflightPublishRequests lock is poisoned");
 
         if let Some(inflight_request) = requests.get_mut(public_key) {
             if signed_packet.signature() == inflight_request.signed_packet.signature() {
                 // No-op, the inflight query is sufficient.
             } else if !signed_packet.more_recent_than(&inflight_request.signed_packet) {
-                return Err(ConcurrencyError::NotMostRecent)?;
+                return Err(ConcurrencyError::NotMostRecent.into());
             } else if let Some(cas) = cas {
                 if cas != inflight_request.signed_packet.timestamp() {
-                    return Err(ConcurrencyError::CasFailed)?;
+                    return Err(ConcurrencyError::CasFailed.into());
                 }
             } else {
-                return Err(ConcurrencyError::ConflictRisk)?;
+                return Err(ConcurrencyError::ConflictRisk.into());
             };
         } else {
             requests.insert(
@@ -213,13 +222,16 @@ impl InflightPublishRequests {
     }
 
     #[cfg(not(wasm_browser))]
-    pub fn cancel_request(&self, public_key: &PublicKey) {
-        let mut inflight = self.requests.lock().expect("InflightPublishRequests lock");
+    pub(crate) fn cancel_request(&self, public_key: &PublicKey) {
+        let mut inflight = self
+            .requests
+            .lock()
+            .expect("InflightPublishRequests lock is poisoned");
 
         inflight.remove(public_key);
     }
 
-    pub fn add_result(
+    pub(crate) fn add_result(
         &mut self,
         public_key: &PublicKey,
         result: Result<(), PublishError>,
@@ -232,7 +244,10 @@ impl InflightPublishRequests {
 
     /// Returns true if request is done.
     fn add_success(&self, public_key: &PublicKey) -> Result<bool, PublishError> {
-        let mut inflight = self.requests.lock().expect("InflightPublishRequests lock");
+        let mut inflight = self
+            .requests
+            .lock()
+            .expect("InflightPublishRequests lock is poisoned");
 
         if let Some(request) = inflight.get_mut(public_key) {
             let majority = self.relays_count / 2 + self.relays_count % 2;
@@ -257,7 +272,10 @@ impl InflightPublishRequests {
         public_key: &PublicKey,
         error: PublishError,
     ) -> Result<bool, PublishError> {
-        let mut inflight = self.requests.lock().expect("InflightPublishRequests lock");
+        let mut inflight = self
+            .requests
+            .lock()
+            .expect("InflightPublishRequests lock is poisoned");
 
         if let Some(request) = inflight.get_mut(public_key) {
             let majority = self.relays_count / 2 + self.relays_count % 2;
@@ -284,19 +302,17 @@ impl InflightPublishRequests {
             }
 
             if self.done(request) {
-                let request = inflight.remove(public_key).expect("infallible");
+                let Some(request) = inflight.remove(public_key) else {
+                    return Ok(false);
+                };
 
                 if request.success_count >= majority {
                     Ok(true)
                 } else {
-                    let most_common_error = request
-                        .errors
-                        .into_iter()
-                        .max_by_key(|&(_, count)| count)
-                        .map(|(error, _)| error)
-                        .expect("infallible");
-
-                    Err(most_common_error)
+                    match request.errors.into_iter().max_by_key(|&(_, count)| count) {
+                        Some((error, _)) => Err(error),
+                        None => Ok(false),
+                    }
                 }
             } else {
                 Ok(false)
@@ -312,7 +328,7 @@ impl InflightPublishRequests {
     }
 }
 
-pub async fn publish_to_relay(
+pub(crate) async fn publish_to_relay(
     http_client: reqwest::Client,
     relay: Url,
     public_key: &PublicKey,
@@ -359,11 +375,8 @@ pub async fn publish_to_relay(
 fn map_reqwest_error(error: reqwest::Error) -> PublishError {
     if error.is_timeout() {
         PublishError::Query(QueryError::Timeout)
-    } else if error.is_status() {
-        match error
-            .status()
-            .expect("previously verified that it is a status error")
-        {
+    } else if let Some(status) = error.status() {
+        match status {
             StatusCode::BAD_REQUEST => {
                 // This should be very unlikely unless relays are misbehaving, still worth
                 // returning to the user to know that relays are misbehaving, and not just a
@@ -384,21 +397,16 @@ fn map_reqwest_error(error: reqwest::Error) -> PublishError {
     }
 }
 
-pub fn format_url(relay: &Url, public_key: &PublicKey) -> Url {
+pub(crate) fn format_url(relay: &Url, public_key: &PublicKey) -> Url {
     let mut url = relay.clone();
+    let path = format!("{}/{}", url.path().trim_end_matches('/'), public_key);
 
-    let mut segments = url
-        .path_segments_mut()
-        .expect("Relay url cannot be base, is it http(s)?");
-
-    segments.push(&public_key.to_string());
-
-    drop(segments);
+    url.set_path(&path);
 
     url
 }
 
-pub async fn resolve_from_relay(
+pub(crate) async fn resolve_from_relay(
     http_client: reqwest::Client,
     relay: Url,
     public_key: PublicKey,
@@ -412,17 +420,21 @@ pub async fn resolve_from_relay(
     *request.timeout_mut() = Some(timeout);
 
     if let Some(ref httpdate) = if_modified_since {
-        request.headers_mut().insert(
-            header::IF_MODIFIED_SINCE,
-            HeaderValue::from_str(httpdate).expect("httpdate to be valid header value"),
-        );
+        if let Ok(httpdate) = HeaderValue::from_str(httpdate) {
+            request
+                .headers_mut()
+                .insert(header::IF_MODIFIED_SINCE, httpdate);
+        }
     }
 
     let response = loop {
-        let response = match http_client
-            .execute(request.try_clone().expect("infallible"))
-            .await
-        {
+        let Some(request_to_send) = request.try_clone() else {
+            cross_debug!("Could not clone the relay request");
+
+            return None;
+        };
+
+        let response = match http_client.execute(request_to_send).await {
             Ok(response) => response,
             Err(error) => {
                 cross_debug!("GET {:?}", error);
@@ -499,9 +511,7 @@ fn should_retry_with_cache_disabled(
     if needs_retry_with_cache_disabled && havent_retried_with_cache_disabled_already {
         request.headers_mut().insert(
             header::CACHE_CONTROL,
-            "no-cache, no-store, must-revalidate"
-                .try_into()
-                .expect("cache control is valid http header value"),
+            HeaderValue::from_static("no-cache, no-store, must-revalidate"),
         );
 
         return true;

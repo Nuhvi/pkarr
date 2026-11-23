@@ -8,7 +8,6 @@
 
 use clap::{Parser, ValueEnum};
 use std::time::Instant;
-use tracing_subscriber;
 
 use pkarr_client::{Client, Keypair, SignedPacket};
 
@@ -47,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
             builder.no_dht();
 
             if let Some(relays) = cli.relays {
-                builder.relays(&relays).unwrap();
+                builder.relays(&relays)?;
             }
         }
         _ => {}
@@ -57,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let keypair = Keypair::random();
 
     let signed_packet = SignedPacket::builder()
-        .txt("_foo".try_into().unwrap(), "bar".try_into().unwrap(), 30)
+        .txt("_foo".try_into()?, "bar".try_into()?, 30)
         .sign(&keypair)?;
 
     let instant = Instant::now();
